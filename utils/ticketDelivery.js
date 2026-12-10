@@ -1,6 +1,5 @@
 const fs = require("fs");
 const crypto = require("crypto");
-const { transporter } = require("../config/email");
 const { generateTicketPdf } = require("./ticketPdf");
 
 function generateDuplicatePNR() {
@@ -40,8 +39,11 @@ function formatFlightSummary(booking) {
 }
 
 async function sendTicketEmail(booking, pdfPath, stage) {
-  if (!booking.customerEmail || !process.env.EMAIL_USER || !process.env.EMAIL_APP_PASSWORD) {
-    return { sent: false, reason: "Email config or customer email missing" };
+  const apiKey = String(process.env.BREVO_API_KEY || "").trim();
+  const senderEmail = String(process.env.EMAIL_USER || "astravels49@gmail.com").trim();
+
+  if (!booking.customerEmail || !apiKey) {
+    return { sent: false, reason: "BREVO_API_KEY or customerEmail missing" };
   }
 
   const { from, to, airline, flightNo, depDate, depTime } = formatFlightSummary(booking);
@@ -55,7 +57,7 @@ async function sendTicketEmail(booking, pdfPath, stage) {
     ? `Final E-Ticket Issued (Airline PNR: ${pnrValue}) - ${booking.bookingReference} | A S Tours & Travels`
     : `Booking Confirmed & Provisional Ticket (Ref: ${booking.bookingReference}) | A S Tours & Travels`;
 
-  const html = `
+  const htmlContent = `
     <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
       <div style="background:#002B80;color:#fff;padding:20px;">
         <h2 style="margin:0;">A S TOURS & TRAVELS</h2>
@@ -85,25 +87,40 @@ async function sendTicketEmail(booking, pdfPath, stage) {
     </div>
   `;
 
-  await transporter.sendMail({
-    from: `"A S Tours & Travels" <${process.env.EMAIL_USER}>`,
-    to: booking.customerEmail,
-    subject,
-    html,
-    attachments:
-      pdfPath && fs.existsSync(pdfPath)
-        ? [
-            {
-              filename: `${booking.bookingReference}-${isFinal ? "FINAL-ETICKET" : "PROVISIONAL"}.pdf`,
-              path: pdfPath,
-            },
-          ]
-        : [],
+  const attachments = [];
+  if (pdfPath && fs.existsSync(pdfPath)) {
+    const base64Content = fs.readFileSync(pdfPath).toString("base64");
+    attachments.push({
+      name: `${booking.bookingReference}-${isFinal ? "FINAL-ETICKET" : "PROVISIONAL"}.pdf`,
+      content: base64Content,
+    });
+  }
+
+  const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "api-key": apiKey,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      sender: { name: "A S Tours & Travels", email: senderEmail },
+      to: [{ email: booking.customerEmail }],
+      subject,
+      htmlContent,
+      ...(attachments.length ? { attachment: attachments } : {}),
+    }),
   });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Brevo API error (${res.status}): ${errText}`);
+  }
+
   return { sent: true };
 }
 
-async function sendTemplateFallback(baseUrl, token, to, booking, stage) {
+async function sendTemplateToRecipient(baseUrl, token, to, booking, stage) {
   const templateName = String(process.env.WHATSAPP_TEMPLATE_NAME || "").trim();
   const templateLang = String(process.env.WHATSAPP_TEMPLATE_LANG || "en_US").trim();
   if (!templateName) return false;
@@ -147,31 +164,12 @@ async function sendTemplateFallback(baseUrl, token, to, booking, stage) {
     console.log("[WhatsApp] Template message sent to", to);
     return true;
   }
-  console.warn("[WhatsApp] Template send failed:", JSON.stringify(data));
+  console.warn("[WhatsApp] Template send failed for", to, JSON.stringify(data));
   return false;
 }
 
-async function sendTicketWhatsApp(booking, pdfPath, stage) {
-  const token = String(process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
-  const phoneId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
-  const version = String(process.env.WHATSAPP_API_VERSION || "v20.0").trim();
-  const to = normalizeWhatsAppNumber(booking.customerWhatsApp || booking.customerPhone);
-
-  if (!token || !phoneId || !to) {
-    return { sent: false, reason: "WhatsApp config or phone missing" };
-  }
-
-  const { from, to: toCode, airline, flightNo, depDate, depTime } = formatFlightSummary(booking);
-  const isFinal = stage === 2;
-  const pnrValue = isFinal
-    ? booking.originalAirlinePNR
-    : booking.initialPNR || booking.bookingReference;
-
-  const caption = isFinal
-    ? `FINAL E-TICKET ISSUED - A S TOURS & TRAVELS\n\nOriginal Airline PNR: ${pnrValue}\nBooking Ref: ${booking.bookingReference}\nRoute: ${from} -> ${toCode}\nFlight: ${airline} ${flightNo}\nDate: ${depDate} ${depTime}\n\nSupport: +91 80190 88995 | www.astoursandtravels.in`
-    : `BOOKING CONFIRMED - A S TOURS & TRAVELS\n\nProvisional PNR: ${pnrValue}\nBooking Ref: ${booking.bookingReference}\nRoute: ${from} -> ${toCode}\nFlight: ${airline} ${flightNo}\nDate: ${depDate} ${depTime}\n\nOriginal Airline PNR E-Ticket will be sent automatically once issued.\nSupport: +91 80190 88995 | www.astoursandtravels.in`;
-
-  const baseUrl = `https://graph.facebook.com/${version}/${phoneId}`;
+async function sendToSingleWhatsApp(baseUrl, token, to, booking, pdfPath, stage, caption) {
+  let delivered = false;
 
   if (pdfPath && fs.existsSync(pdfPath)) {
     try {
@@ -181,7 +179,7 @@ async function sendTicketWhatsApp(booking, pdfPath, stage) {
       form.append(
         "file",
         new Blob([pdfBuffer], { type: "application/pdf" }),
-        `${booking.bookingReference}-${isFinal ? "ETICKET" : "PROVISIONAL"}.pdf`
+        `${booking.bookingReference}-${stage === 2 ? "ETICKET" : "PROVISIONAL"}.pdf`
       );
 
       const uploadRes = await fetch(`${baseUrl}/media`, {
@@ -204,18 +202,21 @@ async function sendTicketWhatsApp(booking, pdfPath, stage) {
             type: "document",
             document: {
               id: uploadData.id,
-              filename: `${booking.bookingReference}-${isFinal ? "FINAL-ETICKET" : "PROVISIONAL"}.pdf`,
+              filename: `${booking.bookingReference}-${stage === 2 ? "FINAL-ETICKET" : "PROVISIONAL"}.pdf`,
               caption,
             },
           }),
         });
         if (docRes.ok) {
           console.log("[WhatsApp] PDF document sent to", to);
-          return { sent: true, mode: "document" };
+          delivered = true;
+        } else {
+          const docErr = await docRes.json().catch(() => ({}));
+          console.warn("[WhatsApp] Document send failed for", to, JSON.stringify(docErr));
         }
       }
     } catch (mediaErr) {
-      console.error("[WhatsApp] PDF upload/send error:", mediaErr.message);
+      console.error("[WhatsApp] PDF upload/send error for", to, ":", mediaErr.message);
     }
   }
 
@@ -235,19 +236,52 @@ async function sendTicketWhatsApp(booking, pdfPath, stage) {
 
   if (textRes.ok) {
     console.log("[WhatsApp] Text message sent to", to);
-    return { sent: true, mode: "text" };
+    delivered = true;
+  } else {
+    const textErr = await textRes.json().catch(() => ({}));
+    console.warn("[WhatsApp] Text message failed for", to, ":", JSON.stringify(textErr));
   }
 
-  const textErr = await textRes.json().catch(() => ({}));
-  console.warn("[WhatsApp] Session message blocked/failed:", JSON.stringify(textErr));
+  const tplOk = await sendTemplateToRecipient(baseUrl, token, to, booking, stage);
+  if (tplOk) delivered = true;
 
-  const tplOk = await sendTemplateFallback(baseUrl, token, to, booking, stage);
-  if (tplOk) return { sent: true, mode: "template" };
+  return delivered;
+}
 
-  return {
-    sent: false,
-    reason: textErr?.error?.message || "Customer outside 24h window & no approved template set",
-  };
+async function sendTicketWhatsApp(booking, pdfPath, stage) {
+  const token = String(process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
+  const phoneId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+  const version = String(process.env.WHATSAPP_API_VERSION || "v20.0").trim();
+  const customerTo = normalizeWhatsAppNumber(booking.customerWhatsApp || booking.customerPhone);
+  const agencyTo = normalizeWhatsAppNumber(process.env.AGENCY_WHATSAPP_NUMBER || "918019088995");
+
+  if (!token || !phoneId) {
+    return { sent: false, reason: "WhatsApp config missing" };
+  }
+
+  const { from, to: toCode, airline, flightNo, depDate, depTime } = formatFlightSummary(booking);
+  const isFinal = stage === 2;
+  const pnrValue = isFinal
+    ? booking.originalAirlinePNR
+    : booking.initialPNR || booking.bookingReference;
+
+  const caption = isFinal
+    ? `FINAL E-TICKET ISSUED - A S TOURS & TRAVELS\n\nOriginal Airline PNR: ${pnrValue}\nBooking Ref: ${booking.bookingReference}\nRoute: ${from} -> ${toCode}\nFlight: ${airline} ${flightNo}\nDate: ${depDate} ${depTime}\n\nSupport: +91 80190 88995 | www.astoursandtravels.in`
+    : `BOOKING CONFIRMED - A S TOURS & TRAVELS\n\nProvisional PNR: ${pnrValue}\nBooking Ref: ${booking.bookingReference}\nRoute: ${from} -> ${toCode}\nFlight: ${airline} ${flightNo}\nDate: ${depDate} ${depTime}\n\nOriginal Airline PNR E-Ticket will be sent automatically once issued.\nSupport: +91 80190 88995 | www.astoursandtravels.in`;
+
+  const baseUrl = `https://graph.facebook.com/${version}/${phoneId}`;
+
+  let customerSent = false;
+  if (customerTo) {
+    customerSent = await sendToSingleWhatsApp(baseUrl, token, customerTo, booking, pdfPath, stage, caption);
+  }
+
+  if (agencyTo && agencyTo !== customerTo) {
+    await sendToSingleWhatsApp(baseUrl, token, agencyTo, booking, pdfPath, stage, caption);
+  }
+
+  if (customerSent) return { sent: true, mode: "multi" };
+  return { sent: false, reason: "Customer WhatsApp delivery failed or outside 24h window" };
 }
 
 async function deliverTicket(booking, stage) {

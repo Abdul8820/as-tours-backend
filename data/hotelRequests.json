@@ -1,0 +1,19 @@
+[
+  {
+    "id": "HTL-1796829447555",
+    "createdAt": "2026-12-09T15:17:27.555Z",
+    "status": "PENDING_ADMIN",
+    "city": "Jeddah",
+    "checkInDate": "2026-12-11",
+    "checkOutDate": "2026-12-16",
+    "roomsCount": 1,
+    "adultsCount": 1,
+    "childrenCount": 0,
+    "hotelPreference": "Hotel: Park Hyatt Jeddah",
+    "roomType": "Standard Room",
+    "customerName": "as tours and travels",
+    "customerPhone": "8019088995",
+    "customerEmail": "",
+    "notes": ""
+  }
+]

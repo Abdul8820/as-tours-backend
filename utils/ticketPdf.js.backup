@@ -1,0 +1,236 @@
+const fs = require("fs");
+const path = require("path");
+const PDFDocument = require("pdfkit");
+
+async function generateTicketPdf(booking) {
+  const dir = path.join(process.cwd(), "uploads", "tickets");
+  fs.mkdirSync(dir, { recursive: true });
+
+  const fileName = `${booking.bookingReference || booking._id}.pdf`;
+  const filePath = path.join(dir, fileName);
+
+  const logoPath = path.join(
+    process.cwd(),
+    "..",
+    "customer-app",
+    "assets",
+    "as-logo.png"
+  );
+
+  const flight = booking.flight || {};
+  const from = flight.fromAirport || {};
+  const to = flight.toAirport || {};
+
+  const dateFormat = (value) => {
+    if (!value) return "-";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime())
+      ? String(value)
+      : date.toLocaleDateString("en-IN", {
+          day: "2-digit",
+          month: "short",
+          year: "numeric",
+          timeZone: "Asia/Kuwait",
+        });
+  };
+
+  const doc = new PDFDocument({
+    size: "A4",
+    margins: { top: 45, bottom: 45, left: 48, right: 48 },
+    margin: 45,
+    bufferPages: true,
+  });
+
+  await new Promise((resolve, reject) => {
+    const stream = fs.createWriteStream(filePath);
+    stream.on("finish", resolve);
+    stream.on("error", reject);
+    doc.on("error", reject);
+    doc.pipe(stream);
+
+    const blue = "#123B70";
+    const lightBlue = "#EAF2FC";
+    const gray = "#555555";
+
+    function header(title) {
+      if (fs.existsSync(logoPath)) {
+        doc.image(logoPath, 250, 35, {
+          fit: [95, 65],
+          align: "center",
+        });
+      }
+
+      doc.fillColor(blue)
+        .font("Helvetica-Bold")
+        .fontSize(19)
+        .text("A S TOURS & TRAVELS", 45, 105, {
+          align: "center",
+        });
+
+      doc.fillColor(gray)
+        .font("Helvetica")
+        .fontSize(10)
+        .text("Your Journey, Our Responsibility", {
+          align: "center",
+        });
+
+      doc.moveDown(1.5);
+      doc.fillColor(blue)
+        .font("Helvetica-Bold")
+        .fontSize(16)
+        .text(title, { align: "center" });
+
+      doc.moveDown(1.2);
+    }
+
+    function section(title) {
+      doc.moveDown(0.8);
+      doc.fillColor(blue)
+        .font("Helvetica-Bold")
+        .fontSize(13)
+        .text(title);
+
+      doc.moveDown(0.35);
+      doc.fillColor("#111111")
+        .font("Helvetica")
+        .fontSize(10);
+    }
+
+    function line(label, value) {
+      doc.fillColor(gray).font("Helvetica-Bold").text(label, {
+        continued: true,
+      });
+      doc.fillColor("#111111")
+        .font("Helvetica")
+        .text(` ${value || "-"}`);
+    }
+
+    // PAGE 1: BOOKING + FLIGHT DETAILS
+    header("BOOKING CONFIRMATION");
+
+    doc.roundedRect(45, doc.y, 505, 105, 8)
+      .fillAndStroke(lightBlue, "#C6D8EF");
+
+    doc.fillColor(blue)
+      .font("Helvetica-Bold")
+      .fontSize(12)
+      .text("BOOKING REFERENCE", 60, doc.y + 15);
+
+    doc.fontSize(15)
+      .text(booking.bookingReference || "-", 60, doc.y + 5);
+
+    doc.fillColor("#111111")
+      .font("Helvetica")
+      .fontSize(10)
+      .text(`Booking Status: ${booking.bookingStatus || "-"}`, 60, 190)
+      .text(`Payment Status: ${booking.paymentStatus || "-"}`, 60, 207)
+      .text(`WhatsApp: ${booking.customerWhatsApp || "-"}`, 60, 224)
+      .text(`Email: ${booking.customerEmail || "-"}`, 60, 241);
+
+    doc.y = 280;
+
+    section("FLIGHT DETAILS");
+
+    line("Airline:", flight.airline || flight.airlineName);
+    line("Flight Number:", flight.flightNumber);
+    line(
+      "Route:",
+      `${from.code || from.city || "-"} (${from.name || from.city || ""}) to ${to.code || to.city || "-"} (${to.name || to.city || ""})`
+    );
+    line("Departure Date:", dateFormat(flight.departureDate));
+    line("Departure Time:", flight.departureTime);
+    line("Arrival Date:", dateFormat(flight.arrivalDate));
+    line("Arrival Time:", flight.arrivalTime);
+    line("Travel Class:", flight.travelClass);
+    line("Flight Type:", flight.flightType);
+    line(
+      "Baggage:",
+      `${flight.checkInBaggage || "-"} Check-in + ${flight.cabinBaggage || "-"} Cabin`
+    );
+
+    doc.moveDown(2);
+    doc.fillColor(gray)
+      .fontSize(9)
+      .text(
+        "Please verify all passenger and flight details before travel.",
+        { align: "center" }
+      );
+
+    // PAGE 2: PASSENGERS + FARE
+    doc.addPage();
+    header("PASSENGER & FARE DETAILS");
+
+    section("PASSENGER INFORMATION");
+
+    const passengers = booking.passengers || [];
+
+    passengers.forEach((p, index) => {
+      if (doc.y > 680) doc.addPage();
+
+      doc.roundedRect(45, doc.y, 505, 105, 6)
+        .fillAndStroke("#F7F9FC", "#D9E2EF");
+
+      const y = doc.y + 12;
+
+      doc.fillColor(blue)
+        .font("Helvetica-Bold")
+        .fontSize(11)
+        .text(`${index + 1}. ${p.passengerType || "Passenger"}`, 58, y);
+
+      doc.fillColor("#111111")
+        .font("Helvetica")
+        .fontSize(10)
+        .text(
+          `Name: ${p.firstName || ""} ${p.lastName || ""}`,
+          58,
+          y + 20
+        )
+        .text(`Date of Birth: ${dateFormat(p.dob)}`, 58, y + 37)
+        .text(`Passport Number: ${p.passportNumber || "-"}`, 58, y + 54)
+        .text(
+          `Passport Issue: ${dateFormat(p.passportIssueDate)}   Expiry: ${dateFormat(p.passportExpiryDate)}`,
+          58,
+          y + 71
+        );
+
+      doc.y += 118;
+    });
+
+    section("FARE & PAYMENT");
+
+    line("Adults:", `${booking.adults || 0} x INR ${booking.adultFare || 0}`);
+    line("Children:", `${booking.children || 0} x INR ${booking.childFare || 0}`);
+    line("Infants:", `${booking.infants || 0} x INR ${booking.infantFare || 0}`);
+
+    doc.moveDown();
+    doc.roundedRect(45, doc.y, 505, 48, 6)
+      .fillAndStroke(lightBlue, "#C6D8EF");
+
+    doc.fillColor(blue)
+      .font("Helvetica-Bold")
+      .fontSize(14)
+      .text(
+        `TOTAL FARE: ${booking.currency || "INR"} ${booking.totalFare || 0}`,
+        60,
+        doc.y + 15
+      );
+
+    doc.moveDown(4);
+    line("Transaction ID:", booking.paymentTransactionId);
+
+    doc.moveDown(2);
+    doc.fillColor(gray)
+      .font("Helvetica")
+      .fontSize(9)
+      .text(
+        "Thank you for choosing A S Tours & Travels.",
+        { align: "center" }
+      );
+
+    doc.end();
+  });
+
+  return filePath;
+}
+
+module.exports = { generateTicketPdf };

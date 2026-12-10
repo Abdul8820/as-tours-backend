@@ -1,0 +1,23 @@
+[
+  {
+    "id": "BUS-1796822591894",
+    "createdAt": "2026-12-09T13:23:11.894Z",
+    "status": "CANCELLED",
+    "fromCity": "Kadapa",
+    "toCity": "Hyderabad",
+    "journeyDate": "2026-12-28",
+    "busType": "AC Sleeper",
+    "seatsCount": 918019088995,
+    "operatorPreference": "",
+    "passengers": [
+      {
+        "name": "as tours and travels"
+      }
+    ],
+    "customerName": "as tours and travels",
+    "customerPhone": "+918019088995",
+    "customerEmail": "",
+    "notes": "",
+    "updatedAt": "2026-12-09T14:18:13.982Z"
+  }
+]

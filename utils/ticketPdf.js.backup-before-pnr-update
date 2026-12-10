@@ -1,0 +1,197 @@
+const fs = require("fs");
+const path = require("path");
+const PDFDocument = require("pdfkit");
+
+async function generateTicketPdf(booking) {
+  const dir = path.join(process.cwd(), "uploads", "tickets");
+  fs.mkdirSync(dir, { recursive: true });
+
+  const filePath = path.join(
+    dir,
+    `${booking.bookingReference || booking._id}.pdf`
+  );
+
+  const flight = booking.flight || {};
+  const from = flight.fromAirport || {};
+  const to = flight.toAirport || {};
+  const passengers = booking.passengers || [];
+
+  const navy = "#102D50";
+  const blue = "#1769AA";
+  const pale = "#EEF4FA";
+  const gray = "#64748B";
+  const border = "#D8E1EB";
+  const dark = "#172B43";
+
+  const date = (v) => {
+    if (!v) return "-";
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? String(v) :
+      d.toLocaleDateString("en-GB", {
+        day: "2-digit", month: "short", year: "numeric",
+        timeZone: "Asia/Kuwait"
+      });
+  };
+
+  const airportNames = { KWI: "KUWAIT", HYD: "HYDERABAD" };
+  const fromName = from.city || from.name || airportNames[from.code] || from.code || "-";
+  const toName = to.city || to.name || airportNames[to.code] || to.code || "-";
+
+  await new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 0, bottom: 0, left: 0, right: 0 },
+      autoFirstPage: true
+    });
+
+    const stream = fs.createWriteStream(filePath);
+    stream.on("finish", resolve);
+    stream.on("error", reject);
+    doc.on("error", reject);
+    doc.pipe(stream);
+
+    const W = 525;
+    const L = 35;
+
+    function text(value, x, y, size = 9, color = dark, bold = false, opts = {}) {
+      doc.fillColor(color)
+        .font(bold ? "Helvetica-Bold" : "Helvetica")
+        .fontSize(size)
+        .text(String(value || "-"), x, y, opts);
+    }
+
+    function section(title, y) {
+      doc.roundedRect(L, y, W, 25, 5).fill(pale);
+      text(title.toUpperCase(), L + 12, y + 8, 9, navy, true);
+    }
+
+    function line(y) {
+      doc.moveTo(L, y).lineTo(L + W, y).strokeColor(border).stroke();
+    }
+
+    // HEADER
+    doc.rect(0, 0, 595, 145).fill(navy);
+
+    const logoPath = path.join(
+      process.cwd(), "..", "customer-app", "assets", "as-logo.png"
+    );
+
+    if (fs.existsSync(logoPath)) {
+      doc.circle(70, 55, 31).fill("#FFFFFF");
+      doc.image(logoPath, 43, 28, { fit: [54, 54] });
+    }
+
+    text("A S TOURS & TRAVELS", 115, 35, 17, "#FFFFFF", true);
+    text("YOUR JOURNEY, OUR RESPONSIBILITY", 115, 59, 8, "#DCE8F5");
+    text("E-TICKET / TRAVEL ITINERARY", 115, 82, 9, "#FFFFFF", true);
+    text("CUSTOMER SUPPORT: 8019088995", 115, 103, 8, "#DCE8F5");
+
+    doc.roundedRect(390, 27, 170, 76, 7).fill("#FFFFFF");
+    text("BOOKING REFERENCE", 402, 39, 7, gray, true);
+    text(booking.bookingReference, 402, 53, 9, navy, true, { width: 145 });
+    text("STATUS", 402, 75, 7, gray, true);
+    text(booking.bookingStatus || "Pending", 455, 74, 9, blue, true);
+
+    // ROUTE CARD
+    doc.roundedRect(L, 125, W, 112, 9)
+      .fillAndStroke("#FFFFFF", border);
+
+    text("FLIGHT JOURNEY", 52, 141, 8, gray, true);
+    text(from.code || "-", 52, 162, 25, navy, true);
+    text(fromName, 52, 194, 9, gray, true);
+
+    doc.moveTo(205, 181).lineTo(385, 181)
+      .lineWidth(1.5).strokeColor(blue).stroke();
+    doc.circle(205, 181, 3).fill(blue);
+    doc.circle(385, 181, 3).fill(blue);
+    text("✈", 282, 165, 17, blue, true);
+    text(flight.flightNumber || "-", 255, 194, 8, gray, true, {
+      width: 90, align: "center"
+    });
+
+    text(to.code || "-", 420, 162, 25, navy, true);
+    text(toName, 420, 194, 9, gray, true);
+
+    // FLIGHT DETAILS
+    section("Flight Details", 255);
+
+    const details = [
+      ["AIRLINE", flight.airline || flight.airlineName || "-"],
+      ["DEPARTURE", `${date(flight.departureDate)}  ${flight.departureTime || ""}`],
+      ["ARRIVAL", `${date(flight.arrivalDate)}  ${flight.arrivalTime || ""}`],
+      ["CLASS", flight.travelClass || "Economy"]
+    ];
+
+    details.forEach((item, i) => {
+      const x = L + 12 + (i % 2) * 260;
+      const y = 294 + Math.floor(i / 2) * 43;
+      text(item[0], x, y, 7, gray, true);
+      text(item[1], x, y + 13, 9, dark, true, { width: 240 });
+    });
+
+    // PNR
+    doc.roundedRect(L, 386, W, 34, 5).fill(pale);
+    text("AIRLINE PNR", L + 12, 398, 7, gray, true);
+    text(flight.airlinePnr || booking.airlinePnr || "Not Available",
+      L + 105, 397, 9, navy, true);
+
+    // PASSENGERS
+    section("Passenger Details", 435);
+
+    let py = 470;
+    const availableHeight = 245;
+    const passengerHeight = Math.min(
+      58,
+      Math.max(38, Math.floor(availableHeight / Math.max(passengers.length, 1)))
+    );
+
+    passengers.forEach((p, i) => {
+      if (py + passengerHeight > 715) return;
+
+      doc.roundedRect(L, py, W, passengerHeight - 5, 5)
+        .fillAndStroke(i % 2 === 0 ? "#F8FAFD" : "#FFFFFF", border);
+
+      text(`${i + 1}. ${(p.passengerType || "Adult").toUpperCase()}`,
+        L + 10, py + 7, 7, blue, true);
+
+      text(`${p.firstName || ""} ${p.lastName || ""}`.trim(),
+        L + 125, py + 7, 9, navy, true, { width: 180 });
+
+      text(`PASSPORT: ${p.passportNumber || "-"}`,
+        L + 330, py + 7, 7, dark, true, { width: 180 });
+
+      text(`DOB: ${date(p.dob)}     BAGGAGE: ${flight.checkInBaggage || "-"}`,
+        L + 10, py + 27, 7, gray, false, { width: 490 });
+
+      py += passengerHeight;
+    });
+
+    // FARE
+    const fareY = Math.max(py + 8, 620);
+    doc.roundedRect(L, fareY, W, 65, 7)
+      .fillAndStroke(pale, "#C8D9EA");
+
+    text("TOTAL AMOUNT", L + 15, fareY + 13, 8, gray, true);
+    text(`${booking.currency || "INR"} ${booking.totalFare || 0}`,
+      L + 15, fareY + 30, 19, navy, true);
+
+    text(`PAYMENT REFERENCE: ${booking.paymentTransactionId || "Not Provided"}`,
+      L + 275, fareY + 30, 7, gray, false, { width: 235 });
+
+    // FOOTER
+    const footerY = Math.min(fareY + 85, 785);
+    line(footerY);
+    text("A S TOURS & TRAVELS", L, footerY + 12, 9, navy, true,
+      { width: W, align: "center" });
+    text("Thank you for choosing us. Have a safe journey!",
+      L, footerY + 28, 8, gray, false, { width: W, align: "center" });
+    text("Agency-generated travel itinerary. Not an airline-issued ticket.",
+      L, footerY + 42, 7, gray, false, { width: W, align: "center" });
+
+    doc.end();
+  });
+
+  return filePath;
+}
+
+module.exports = { generateTicketPdf };

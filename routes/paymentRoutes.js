@@ -230,4 +230,22 @@ router.get("/status/:orderId", async (req, res) => {
   }
 });
 
+
+router.get("/booking/:bookingId/status", async (req, res) => {
+  try {
+    const b = await Booking.findById(req.params.bookingId);
+    if (!b) return res.status(404).json({ success: false, message: "Booking not found" });
+    return res.json({
+      success: true,
+      verified: b.paymentStatus === "Paid",
+      state: b.paymentStatus === "Paid" ? "COMPLETED" : "PENDING",
+      paymentStatus: b.paymentStatus,
+      bookingReference: b.bookingReference,
+      booking: b,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 module.exports = router;

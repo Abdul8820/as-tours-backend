@@ -621,10 +621,17 @@ router.post(
         });
       }
 
-      const totalFare =
+      const totalFare = Number((
         adults * adultFare +
         children * childFare +
-        infants * infantFare;
+        infants * infantFare
+      ).toFixed(2));
+      // PhonePe collects INR. This amount is calculated and persisted by the server.
+      const paymentAmountINR = Number((totalFare * Number(targetCurrency.rateToINR)).toFixed(2));
+      if (!Number.isFinite(paymentAmountINR) || paymentAmountINR <= 0) {
+        cleanupFiles();
+        return res.status(400).json({ success: false, message: "Unable to calculate INR payment amount." });
+      }
 
       // Reserve seats and create booking atomically.
       const session = await mongoose.startSession();
@@ -677,6 +684,7 @@ router.post(
                 childFare,
                 infantFare,
                 totalFare,
+                paymentAmountINR,
                 currency: displayCurrency,
                 fareSnapshot: {
                   originalCurrency,
@@ -712,6 +720,7 @@ router.post(
           _id: booking._id,
           bookingReference: booking.bookingReference,
           currency: booking.currency,
+          paymentAmountINR: booking.paymentAmountINR,
           initialPNR: booking.initialPNR,
           originalAirlinePNR: booking.originalAirlinePNR,
           customerEmail: booking.customerEmail,
@@ -1347,57 +1356,12 @@ router.patch("/:id/payment-status", adminAuth, async (req, res) => {
 });
 
 
-// STAGE 1: COMPLETE PAYMENT (Auto Duplicate PNR + Email & WhatsApp)
+// Customer-side payment completion is disabled. Only verified PhonePe callbacks/status may mark Paid.
 router.post("/:id/complete-payment", async (req, res) => {
-  try {
-    if (!mongoose.isValidObjectId(req.params.id)) {
-      return res.status(400).json({ success: false, message: "Invalid booking ID" });
-    }
-    const booking = await Booking.findById(req.params.id);
-    if (!booking) {
-      return res.status(404).json({ success: false, message: "Booking not found" });
-    }
-    if (booking.bookingStatus === "Cancelled") {
-      return res.status(400).json({ success: false, message: "This booking expired or was cancelled." });
-    }
-
-    const {
-      paymentProvider = "UPI_GATEWAY",
-      paymentMethod = "UPI",
-      paymentReference = "",
-      paymentTransactionId = "",
-      upiId = "",
-      cardLast4 = "",
-    } = req.body || {};
-
-    const txnId =
-      String(paymentTransactionId || "").trim() ||
-      "TXN" + Date.now() + crypto.randomBytes(3).toString("hex").toUpperCase();
-
-    booking.paymentStatus = "Paid";
-    booking.paymentProvider = String(paymentProvider || paymentMethod);
-    booking.paymentTransactionId = txnId;
-    booking.paymentReference = String(
-      paymentReference || upiId || (cardLast4 ? "CARD-" + cardLast4 : paymentMethod)
-    ).trim();
-    booking.paymentAmount = booking.totalFare;
-    booking.paymentVerifiedAt = new Date();
-    booking.pendingExpiresAt = null;
-    if (!booking.initialPNR) booking.initialPNR = generateDuplicatePNR();
-
-    await booking.save();
-    const delivery = await deliverTicket(booking, 1);
-
-    return res.json({
-      success: true,
-      message: "Payment successful. Provisional confirmation sent to Email & WhatsApp.",
-      delivery,
-      booking,
-    });
-  } catch (error) {
-    console.error("Complete Payment Error:", error);
-    return res.status(500).json({ success: false, message: "Unable to complete payment" });
-  }
+  return res.status(410).json({
+    success: false,
+    message: "Direct payment completion is disabled. Complete payment through PhonePe checkout."
+  });
 });
 
 // STAGE 2: ADMIN ISSUE ORIGINAL AIRLINE PNR (Final E-Ticket + Auto Email & WhatsApp)
@@ -1439,6 +1403,33 @@ router.patch("/:id/original-pnr", adminAuth, async (req, res) => {
   } catch (error) {
     console.error("Original PNR Error:", error);
     return res.status(500).json({ success: false, message: "Unable to issue Original Airline PNR" });
+  }
+});
+
+
+// PUBLIC: DOWNLOAD TICKET PDF (Only after Paid)
+router.get("/:id/ticket-pdf", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID" });
+    }
+    const booking = await Booking.findById(req.params.id);
+    if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+    if (booking.paymentStatus !== "Paid") {
+      return res.status(403).json({ success: false, message: "Ticket PDF is available only after payment is verified." });
+    }
+    const path = require("path");
+    let pdfPath = booking.ticketPdfPath;
+    if (!pdfPath || !require("fs").existsSync(pdfPath)) {
+      pdfPath = await generateTicketPdf(booking);
+      booking.ticketPdfPath = pdfPath;
+      booking.ticketPdfGeneratedAt = new Date();
+      await booking.save();
+    }
+    return res.download(path.resolve(pdfPath), `AS-Ticket-${booking.bookingReference}.pdf`);
+  } catch (err) {
+    console.error("Ticket PDF Download Error:", err);
+    return res.status(500).json({ success: false, message: "Unable to download ticket PDF" });
   }
 });
 

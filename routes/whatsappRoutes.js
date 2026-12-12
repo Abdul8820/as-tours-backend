@@ -585,8 +585,9 @@ async function createBooking(phone, s) {
       totalFare: total,
       currency: "INR",
 
-      bookingStatus: "Confirmed",
-      paymentStatus: "Pending"
+      bookingStatus: "Pending",
+      paymentStatus: "Pending",
+      pendingExpiresAt: new Date(Date.now() + 30 * 60 * 1000)
     });
   } catch (error) {
     await FlightOffer.updateOne(

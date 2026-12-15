@@ -35,6 +35,14 @@ const bookingSchema = new mongoose.Schema(
       default: "Website",
     },
 
+    // Customer account ownership
+    customerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Customer",
+      default: null,
+      index: true,
+    },
+
     customerEmail: {
       type: String,
       lowercase: true,
@@ -123,11 +131,21 @@ const bookingSchema = new mongoose.Schema(
     },
 
     paymentProvider: { type: String, default: null },
-    paymentOrderId: { type: String, default: null },
+    paymentOrderId: { type: String, default: null, index: true },
+    paymentCheckoutUrl: { type: String, default: null },
+    paymentAmountINR: { type: Number, default: null, min: 0 },
+    paymentState: { type: String, default: "PENDING" },
+    latePaymentAt: { type: Date, default: null },
+    paymentReviewRequired: { type: Boolean, default: false },
     paymentTransactionId: { type: String, default: null },
     paymentReference: { type: String, default: null },
     paymentAmount: { type: Number, default: 0 },
     paymentVerifiedAt: { type: Date, default: null },
+
+    // Atomic PhonePe order creation lock
+    paymentOrderLockToken: { type: String, default: null },
+    paymentOrderLockUntil: { type: Date, default: null },
+    paymentOrderLockStartedAt: { type: Date, default: null },
 
     initialPNR: { type: String, default: null, trim: true, uppercase: true },
     originalAirlinePNR: { type: String, default: null, trim: true, uppercase: true },

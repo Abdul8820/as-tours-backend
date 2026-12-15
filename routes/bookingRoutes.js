@@ -10,6 +10,7 @@ const path = require("path");
 const multer = require("multer");
 
 const Booking = require("../models/Booking");
+const Customer = require("../models/Customer");
 const FlightOffer = require("../models/FlightOffer");
 const Currency = require("../models/Currency");
 const EmailOTP = require("../models/EmailOTP");
@@ -78,36 +79,90 @@ function createOTPHash(email, otp) {
     .digest("hex");
 }
 
-function verifyCustomerToken(req, res, next) {
-  const authHeader = req.headers.authorization || "";
-  const queryToken = String(req.query.token || "").trim();
-  const rawToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : queryToken;
-
-  if (!rawToken) {
-    return res.status(401).json({
-      success: false,
-      message: "Please verify your email first",
-    });
-  }
-
+async function verifyCustomerToken(req, res, next) {
   try {
-    const decoded = jwt.verify(rawToken, process.env.JWT_SECRET);
+    const authHeader = req.headers.authorization || "";
 
-    if (!["customer-account", "customer-bookings"].includes(decoded.purpose) || !decoded.email) {
-      return res.status(403).json({
+    if (!authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
         success: false,
-        message: "Invalid customer session",
+        message: "Please sign in to your customer account.",
       });
     }
 
-    req.customerEmail = decoded.email;
-    next();
+    const decoded = jwt.verify(
+      authHeader.slice(7).trim(),
+      process.env.JWT_SECRET
+    );
+
+    if (
+      decoded.purpose !== "customer-account" ||
+      !mongoose.Types.ObjectId.isValid(decoded.customerId)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Invalid customer session.",
+      });
+    }
+
+    const customer = await Customer.findById(decoded.customerId);
+
+    if (!customer || !customer.isActive) {
+      return res.status(403).json({
+        success: false,
+        message: "Customer account not found or inactive.",
+      });
+    }
+
+    req.customer = customer;
+    req.customerId = customer._id;
+    req.customerEmail = customer.isEmailVerified ? customer.email : null;
+    req.customerMobile = customer.isMobileVerified ? customer.mobile : null;
+
+    return next();
   } catch (error) {
     return res.status(401).json({
       success: false,
-      message: "Session expired. Please verify your email again.",
+      message: "Session expired. Please sign in again.",
     });
   }
+}
+
+async function getCustomerBookingFilter(customer) {
+  const alternatives = [{ customerId: customer._id }];
+
+  if (customer.isEmailVerified && customer.email) {
+    const email = String(customer.email).trim().toLowerCase();
+    const count = await Customer.countDocuments({
+      email,
+      isEmailVerified: true,
+      isActive: true,
+    });
+
+    if (count === 1) {
+      alternatives.push({ customerId: null, customerEmail: email });
+    }
+  }
+
+  if (customer.isMobileVerified && customer.mobile) {
+    const count = await Customer.countDocuments({
+      mobile: customer.mobile,
+      isMobileVerified: true,
+      isActive: true,
+    });
+
+    if (count === 1) {
+      alternatives.push({
+        customerId: null,
+        $or: [
+          { customerPhone: customer.mobile },
+          { customerWhatsApp: customer.mobile },
+        ],
+      });
+    }
+  }
+
+  return { $or: alternatives };
 }
 
 // =====================================
@@ -297,6 +352,7 @@ router.post("/verify-otp", async (req, res) => {
 
 router.post(
   "/",
+  verifyCustomerToken,
   (req, res, next) => {
     passportUpload.array("passportDocuments", 9)(req, res, (err) => {
       if (err) {
@@ -329,26 +385,41 @@ router.post(
       }
     };
 
-    try {
-      const email = String(req.body.customerEmail || "")
+      try {
+    const requestedEmail = String(req.body.customerEmail || "")
         .trim()
         .toLowerCase();
 
-      const customerMobile = String(req.body.customerMobile || "").trim();
+      const email = req.customerEmail;
 
-      if (!customerMobile) {
+      if (requestedEmail && (!email || requestedEmail !== email)) {
         cleanupFiles();
-        return res.status(400).json({
+        return res.status(403).json({
           success: false,
-          message: "Customer mobile number is required",
+          message: "Booking email must match your verified account.",
         });
       }
 
-      if (!emailPattern.test(email)) {
+      // Mobile number is mandatory, but mobile OTP verification is not required.
+      const rawCustomerMobile = String(
+        req.body.customerMobile || req.body.mobile || ""
+      ).trim();
+
+      const customerMobile = rawCustomerMobile.replace(/[^0-9]/g, "");
+
+      if (customerMobile.length < 7 || customerMobile.length > 15) {
         cleanupFiles();
         return res.status(400).json({
           success: false,
-          message: "Enter a valid customer email address",
+          message: "Enter a valid mobile number (7 to 15 digits).",
+        });
+      }
+
+      if (email && !emailPattern.test(email)) {
+        cleanupFiles();
+        return res.status(400).json({
+          success: false,
+          message: "Enter a valid customer email address.",
         });
       }
 
@@ -671,6 +742,7 @@ router.post(
             [
               {
                 bookingSource: ["Website", "App", "WhatsApp", "Admin"].includes(req.body.bookingSource) ? req.body.bookingSource : "Website",
+                customerId: req.customer._id,
                 customerEmail: email,
                 customerPhone: customerMobile,
                 customerWhatsApp: customerMobile,
@@ -764,9 +836,8 @@ router.post(
 
 router.get("/my-bookings", verifyCustomerToken, async (req, res) => {
   try {
-    const bookings = await Booking.find({
-      customerEmail: req.customerEmail,
-    })
+    const ownershipFilter = await getCustomerBookingFilter(req.customer);
+    const bookings = await Booking.find(ownershipFilter)
       .select("-passengers.passportNumber -passengers.passportDocumentPath")
       .sort({ createdAt: -1 })
       .lean();
@@ -940,6 +1011,21 @@ router.get("/:id/ticket", adminAuth, async (req, res) => {
       });
     }
 
+    if (
+      booking.bookingStatus !== "Confirmed" ||
+      booking.paymentStatus !== "Paid" ||
+      !booking.paymentVerifiedAt ||
+      booking.paymentProvider !== "PhonePe" ||
+      booking.paymentState !== "COMPLETED" ||
+      !booking.paymentTransactionId ||
+      booking.paymentReviewRequired === true
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Ticket download is allowed only for confirmed bookings with verified PhonePe payment and no pending payment review.",
+      });
+    }
+
     if (!booking.ticketPdfPath) {
       return res.status(404).json({
         success: false,
@@ -998,7 +1084,17 @@ router.get("/:id/ticket", adminAuth, async (req, res) => {
 // GET /api/bookings/:id/my-ticket
 // =====================================
 
-router.get("/:id/my-ticket", verifyCustomerToken, async (req, res) => {
+router.get("/:id/my-ticket", (req, res, next) => {
+  // File downloads must use an Authorization header; never put JWTs in URLs.
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({
+      success: false,
+      message: "Please verify your email and sign in to download this ticket",
+    });
+  }
+  return verifyCustomerToken(req, res, next);
+}, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1009,9 +1105,12 @@ router.get("/:id/my-ticket", verifyCustomerToken, async (req, res) => {
       });
     }
 
+    const ownershipFilter = await getCustomerBookingFilter(req.customer);
     const booking = await Booking.findOne({
-      _id: id,
-      customerEmail: req.customerEmail,
+      $and: [
+        { _id: id },
+        ownershipFilter,
+      ],
     });
 
     if (!booking) {
@@ -1021,10 +1120,16 @@ router.get("/:id/my-ticket", verifyCustomerToken, async (req, res) => {
       });
     }
 
-    if (booking.bookingStatus !== "Confirmed") {
+    if (
+      booking.bookingStatus !== "Confirmed" ||
+      booking.paymentStatus !== "Paid" ||
+      !booking.paymentVerifiedAt ||
+      booking.paymentProvider !== "PhonePe" ||
+      booking.paymentReviewRequired === true
+    ) {
       return res.status(403).json({
         success: false,
-        message: "Ticket is available only for confirmed bookings",
+        message: "Ticket is available only after payment verification and booking confirmation",
       });
     }
 
@@ -1174,6 +1279,17 @@ router.patch("/:id/status", adminAuth, async (req, res) => {
       }
 
       if (bookingStatus === "Cancelled") {
+        if (
+          existingBooking.paymentStatus === "Paid" ||
+          existingBooking.paymentVerifiedAt
+        ) {
+          const error = new Error(
+            "This booking has a verified payment. Complete the refund process before cancelling it."
+          );
+          error.statusCode = 409;
+          throw error;
+        }
+
         const seatsToRestore =
           Number(existingBooking.adults || 0) +
           Number(existingBooking.children || 0);
@@ -1206,8 +1322,14 @@ router.patch("/:id/status", adminAuth, async (req, res) => {
           throw error;
         }
 
-        if (seatsToRestore > 0 && existingBooking.flightOfferId) {
-          await FlightOffer.updateOne(
+        if (seatsToRestore > 0) {
+          if (!existingBooking.flightOfferId) {
+            throw new Error(
+              "Flight offer ID is missing. Cancellation transaction aborted to protect seat inventory."
+            );
+          }
+
+          const restoreResult = await FlightOffer.updateOne(
             { _id: existingBooking.flightOfferId },
             {
               $inc: {
@@ -1216,11 +1338,34 @@ router.patch("/:id/status", adminAuth, async (req, res) => {
             },
             { session }
           );
+
+          if (restoreResult.matchedCount === 0) {
+            throw new Error(
+              `Flight offer ${existingBooking.flightOfferId} not found. Cancellation transaction aborted to protect seat inventory.`
+            );
+          }
         }
 
         booking = updatedBooking;
         seatsRestored = true;
         return;
+      }
+
+      if (bookingStatus === "Confirmed") {
+        if (
+          existingBooking.paymentStatus !== "Paid" ||
+          !existingBooking.paymentVerifiedAt ||
+          existingBooking.paymentProvider !== "PhonePe" ||
+          existingBooking.paymentState !== "COMPLETED" ||
+          !existingBooking.paymentTransactionId ||
+          existingBooking.paymentReviewRequired === true
+        ) {
+          const error = new Error(
+            "Booking can be confirmed only after verified PhonePe payment and completion of any payment review."
+          );
+          error.statusCode = 403;
+          throw error;
+        }
       }
 
       const updateData = {
@@ -1308,7 +1453,14 @@ router.patch("/:id/payment-status", adminAuth, async (req, res) => {
     }
 
     const { paymentStatus } = req.body;
-    const allowedStatuses = ["Pending", "Paid", "Failed"];
+    const allowedStatuses = ["Pending", "Failed"];
+
+    if (paymentStatus === "Paid") {
+      return res.status(403).json({
+        success: false,
+        message: "Manual payment marking as Paid is disabled. Verify payment through the approved payment workflow.",
+      });
+    }
 
     if (!allowedStatuses.includes(paymentStatus)) {
       return res.status(400).json({
@@ -1322,27 +1474,20 @@ router.patch("/:id/payment-status", adminAuth, async (req, res) => {
       return res.status(404).json({ success: false, message: "Booking not found" });
     }
 
-    booking.paymentStatus = paymentStatus;
-    let delivery = null;
-
-    if (paymentStatus === "Paid") {
-      booking.pendingExpiresAt = null;
-      if (!booking.paymentVerifiedAt) booking.paymentVerifiedAt = new Date();
-      if (!booking.paymentAmount) booking.paymentAmount = booking.totalFare;
-      if (!booking.initialPNR) booking.initialPNR = generateDuplicatePNR();
-      await booking.save();
-
-      if (!booking.stage1DeliveredAt && !booking.originalAirlinePNR) {
-        delivery = await deliverTicket(booking, 1);
-      }
-    } else {
-      await booking.save();
+    if (booking.paymentStatus === "Paid" && booking.paymentVerifiedAt) {
+      return res.status(403).json({
+        success: false,
+        message: "A gateway-verified payment record cannot be manually changed.",
+      });
     }
+
+    booking.paymentStatus = paymentStatus;
+    // Admin may flag a payment as Pending/Failed, but cannot create gateway verification.
+    await booking.save();
 
     return res.json({
       success: true,
       message: "Payment status updated successfully",
-      delivery,
       booking,
     });
   } catch (error) {
@@ -1381,15 +1526,23 @@ router.patch("/:id/original-pnr", adminAuth, async (req, res) => {
     if (booking.bookingStatus === "Cancelled") {
       return res.status(400).json({ success: false, message: "Cannot issue PNR for cancelled booking" });
     }
+    if (
+      booking.paymentStatus !== "Paid" ||
+      !booking.paymentVerifiedAt ||
+      booking.paymentProvider !== "PhonePe" ||
+      booking.paymentState !== "COMPLETED" ||
+      !booking.paymentTransactionId ||
+      booking.paymentReviewRequired === true
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Payment must be verified by the payment provider before issuing an airline PNR.",
+      });
+    }
 
     booking.originalAirlinePNR = rawPnr;
     booking.bookingStatus = "Confirmed";
-    booking.paymentStatus = "Paid";
     booking.pendingExpiresAt = null;
-    if (!booking.paymentVerifiedAt) {
-      booking.paymentVerifiedAt = new Date();
-      booking.paymentAmount = booking.totalFare;
-    }
 
     await booking.save();
     const delivery = await deliverTicket(booking, 2);
@@ -1407,30 +1560,5 @@ router.patch("/:id/original-pnr", adminAuth, async (req, res) => {
 });
 
 
-// PUBLIC: DOWNLOAD TICKET PDF (Only after Paid)
-router.get("/:id/ticket-pdf", async (req, res) => {
-  try {
-    if (!mongoose.isValidObjectId(req.params.id)) {
-      return res.status(400).json({ success: false, message: "Invalid booking ID" });
-    }
-    const booking = await Booking.findById(req.params.id);
-    if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
-    if (booking.paymentStatus !== "Paid") {
-      return res.status(403).json({ success: false, message: "Ticket PDF is available only after payment is verified." });
-    }
-    const path = require("path");
-    let pdfPath = booking.ticketPdfPath;
-    if (!pdfPath || !require("fs").existsSync(pdfPath)) {
-      pdfPath = await generateTicketPdf(booking);
-      booking.ticketPdfPath = pdfPath;
-      booking.ticketPdfGeneratedAt = new Date();
-      await booking.save();
-    }
-    return res.download(path.resolve(pdfPath), `AS-Ticket-${booking.bookingReference}.pdf`);
-  } catch (err) {
-    console.error("Ticket PDF Download Error:", err);
-    return res.status(500).json({ success: false, message: "Unable to download ticket PDF" });
-  }
-});
 
 module.exports = router;

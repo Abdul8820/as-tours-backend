@@ -54,7 +54,7 @@ async function seedDefaultAirports() {
 router.get("/", async (req, res) => {
   try {
     const airports = await Airport.find({ isActive: true })
-      .select("code name city country")
+      .select("code name city country latitude longitude")
       .sort({ country: 1, city: 1 })
       .lean();
 
@@ -95,7 +95,7 @@ router.get("/search", async (req, res) => {
         { country: regex },
       ],
     })
-      .select("code name city country")
+      .select("code name city country latitude longitude")
       .limit(15)
       .lean();
 

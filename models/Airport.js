@@ -24,6 +24,18 @@ const airportSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    latitude: {
+      type: Number,
+      min: -90,
+      max: 90,
+      default: null,
+    },
+    longitude: {
+      type: Number,
+      min: -180,
+      max: 180,
+      default: null,
+    },
     isActive: {
       type: Boolean,
       default: true,

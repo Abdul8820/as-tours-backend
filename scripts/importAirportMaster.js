@@ -58,7 +58,8 @@ async function main() {
       name: row.name,
       city: row.municipality || row.name,
       country,
-      isActive: true
+      latitude: Number(row.latitude_deg),
+      longitude: Number(row.longitude_deg)
     });
   }
 
@@ -73,7 +74,10 @@ async function main() {
   const operations = airports.map(airport => ({
     updateOne: {
       filter: { code: airport.code },
-      update: { $set: airport },
+      update: {
+        $set: airport,
+        $setOnInsert: { isActive: true }
+      },
       upsert: true
     }
   }));

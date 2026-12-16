@@ -26,6 +26,7 @@ const bookingRoutes = require("./routes/bookingRoutes");
 const whatsappRoutes = require("./routes/whatsappRoutes");
 const airportRoutes = require("./routes/airportRoutes");
 const customerAuthRoutes = require("./routes/customerAuthRoutes");
+const notificationRoutes = require("./routes/notificationRoutes");
 const newsletterRoutes = require("./routes/newsletterRoutes");
 const serviceApplicationRoutes = require("./routes/serviceApplicationRoutes");
 const trainRoutes = require("./routes/trainRoutes");
@@ -235,6 +236,7 @@ app.use("/api/whatsapp", whatsappRoutes);
 // =====================================
 
 app.use("/api/customer", customerAuthRoutes);
+app.use("/api/notifications", notificationRoutes);
 
 app.use("/api/newsletter", newsletterRoutes);
 

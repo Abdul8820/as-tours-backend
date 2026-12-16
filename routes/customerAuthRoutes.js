@@ -58,6 +58,7 @@ function publicCustomer(customer) {
     name: customer.name,
     email: customer.email || null,
     mobile: customer.mobile || null,
+    mobileCountryCode: customer.mobileCountryCode || "+91",
     isEmailVerified: customer.isEmailVerified,
     isMobileVerified: customer.isMobileVerified,
     isGoogleVerified: customer.isGoogleVerified,
@@ -84,11 +85,11 @@ async function saveOTP({ email = null, mobile = null, channel, purpose }) {
 
   const otp = createOTP();
 
-  if (channel === "email") {
-    await sendOTPEmail(email, otp);
-  } else {
-    await sendWhatsAppOTP(mobile, otp);
+  if (channel !== "email" || !email) {
+    throw new Error("Only email OTP is supported.");
   }
+
+  await sendOTPEmail(email, otp);
 
   await CustomerOTP.findOneAndUpdate(
     filter,
@@ -103,52 +104,6 @@ async function saveOTP({ email = null, mobile = null, channel, purpose }) {
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   );
-}
-
-async function sendWhatsAppOTP(mobile, otp) {
-  const token = process.env.WHATSAPP_ACCESS_TOKEN;
-  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-  const template = process.env.WHATSAPP_OTP_TEMPLATE_NAME;
-  const language = process.env.WHATSAPP_OTP_LANGUAGE || "en";
-
-  if (!token || !phoneId || !template) {
-    throw new Error("WhatsApp OTP configuration is missing.");
-  }
-
-  const response = await fetch(
-    `https://graph.facebook.com/${process.env.WHATSAPP_API_VERSION || "v25.0"}/${phoneId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: mobile,
-        type: "template",
-        template: {
-          name: template,
-          language: { code: language },
-          components: [{
-            type: "body",
-            parameters: [{
-              type: "text",
-              text: otp,
-            }],
-          }],
-        },
-      }),
-    }
-  );
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    console.error("WhatsApp OTP API error:", data);
-    throw new Error("Could not send WhatsApp OTP.");
-  }
 }
 
 async function verifyOTP({ email = null, mobile = null, purpose, otp }) {
@@ -172,9 +127,15 @@ async function verifyOTP({ email = null, mobile = null, purpose, otp }) {
     return { valid: false, message: "Too many attempts. Request a new OTP." };
   }
 
-  const submittedHash = hashOTP(otp);
+  const submittedHash = Buffer.from(hashOTP(otp), "hex");
+  const storedHash = Buffer.from(String(record.otpHash || ""), "hex");
 
-  if (submittedHash !== record.otpHash) {
+  const hashesMatch =
+    submittedHash.length === storedHash.length &&
+    submittedHash.length > 0 &&
+    crypto.timingSafeEqual(submittedHash, storedHash);
+
+  if (!hashesMatch) {
     record.attempts += 1;
     await record.save();
 
@@ -485,98 +446,85 @@ router.post("/email/verify-otp", async (req, res) => {
   }
 });
 
-// WHATSAPP: SEND OTP
-router.post("/whatsapp/send-otp", async (req, res) => {
+// UPDATE CUSTOMER PROFILE MOBILE
+router.put("/profile/mobile", async (req, res) => {
   try {
-    const mobile = normalizeMobile(req.body.mobile);
+    const authHeader = req.headers.authorization || "";
 
-    if (mobile.length < 8 || mobile.length > 15) {
-      return res.status(400).json({
+    if (!authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
         success: false,
-        message: "Enter a valid mobile number with country code.",
+        message: "Please sign in again.",
       });
     }
 
-    await saveOTP({
-      mobile,
-      channel: "whatsapp",
-      purpose: "whatsapp-login",
-    });
+    let decoded;
+    try {
+      decoded = jwt.verify(
+        authHeader.slice(7),
+        process.env.JWT_SECRET
+      );
+    } catch {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid or expired login session.",
+      });
+    }
 
-    res.json({
+    if (
+      !decoded.customerId ||
+      decoded.purpose !== "customer-account"
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid customer session.",
+      });
+    }
+
+    const mobile = normalizeMobile(req.body?.mobile);
+    const mobileCountryCode = String(
+      req.body?.mobileCountryCode || "+91"
+    ).trim();
+
+    if (mobile.length < 7 || mobile.length > 15) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid mobile number (7 to 15 digits).",
+      });
+    }
+
+    if (!/^\+\d{1,4}$/.test(mobileCountryCode)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select a valid country code.",
+      });
+    }
+
+    const customer = await Customer.findById(decoded.customerId);
+
+    if (!customer || !customer.isActive) {
+      return res.status(404).json({
+        success: false,
+        message: "Customer account not found or inactive.",
+      });
+    }
+
+    customer.mobile = mobile;
+    customer.mobileCountryCode = mobileCountryCode;
+    customer.isMobileVerified = false;
+
+    await customer.save();
+
+    return res.json({
       success: true,
-      message: "WhatsApp OTP sent successfully.",
-    });
-  } catch (error) {
-    console.error("WhatsApp send OTP error:", error);
-    res.status(error.status || 500).json({
-      success: false,
-      message: error.message || "Could not send WhatsApp OTP.",
-    });
-  }
-});
-
-// WHATSAPP: VERIFY OTP AND LOGIN
-router.post("/whatsapp/verify-otp", async (req, res) => {
-  try {
-    const mobile = normalizeMobile(req.body.mobile);
-    const otp = String(req.body.otp || "").trim();
-
-    if (!mobile || !/^\d{6}$/.test(otp)) {
-      return res.status(400).json({
-        success: false,
-        message: "Mobile number and 6-digit OTP required.",
-      });
-    }
-
-    const result = await verifyOTP({
-      mobile,
-      purpose: "whatsapp-login",
-      otp,
-    });
-
-    if (!result.valid) {
-      return res.status(400).json({
-        success: false,
-        message: result.message,
-      });
-    }
-
-    let customer = await Customer.findOne({ mobile });
-
-    if (!customer) {
-      customer = await Customer.create({
-        name: `Customer ${mobile.slice(-4)}`,
-        mobile,
-        isMobileVerified: true,
-        authProviders: ["whatsapp"],
-      });
-    } else {
-      customer.isMobileVerified = true;
-      if (!customer.authProviders.includes("whatsapp")) {
-        customer.authProviders.push("whatsapp");
-      }
-      await customer.save();
-    }
-
-    if (!customer.isActive) {
-      return res.status(403).json({
-        success: false,
-        message: "Your account is inactive.",
-      });
-    }
-
-    res.json({
-      success: true,
-      message: "WhatsApp login successful.",
-      token: createCustomerToken(customer),
+      message: "Mobile number saved successfully.",
       user: publicCustomer(customer),
     });
   } catch (error) {
-    console.error("WhatsApp verify error:", error);
-    res.status(500).json({
+    console.error("Update customer mobile error:", error);
+    return res.status(500).json({
       success: false,
-      message: "WhatsApp login failed.",
+      message: "Unable to save mobile number.",
     });
   }
 });

@@ -1,3 +1,4 @@
+
 const mongoose = require("mongoose");
 
 const customerSchema = new mongoose.Schema(
@@ -18,6 +19,13 @@ const customerSchema = new mongoose.Schema(
     mobile: {
       type: String,
       default: null,
+      trim: true,
+    },
+
+    // Customer mobile country code
+    mobileCountryCode: {
+      type: String,
+      default: "+91",
       trim: true,
     },
 

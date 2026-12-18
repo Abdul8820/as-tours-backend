@@ -10,6 +10,7 @@ const path = require("path");
 const multer = require("multer");
 
 const Booking = require("../models/Booking");
+const Notification = require("../models/Notification");
 const Customer = require("../models/Customer");
 const FlightOffer = require("../models/FlightOffer");
 const Currency = require("../models/Currency");
@@ -117,7 +118,7 @@ async function verifyCustomerToken(req, res, next) {
     req.customer = customer;
     req.customerId = customer._id;
     req.customerEmail = customer.isEmailVerified ? customer.email : null;
-    req.customerMobile = customer.isMobileVerified ? customer.mobile : null;
+    req.customerMobile = customer.mobile || null;
 
     return next();
   } catch (error) {
@@ -423,17 +424,123 @@ router.post(
         });
       }
 
-      const flightOfferId = String(req.body.flightOfferId || "").trim();
+      const isLiveFlight = String(req.body.isLiveFlight || "").trim().toLowerCase() === "true";
+      if (isLiveFlight) {
+        let liveFlightData = {};
+        try {
+          liveFlightData = JSON.parse(String(req.body.liveFlight || "{}"));
+        } catch {
+          cleanupFiles();
+          return res.status(400).json({ success: false, message: "Invalid live flight data." });
+        }
+        let livePassengers = [];
+        try {
+          livePassengers = JSON.parse(String(req.body.passengers || "[]"));
+        } catch {
+          cleanupFiles();
+          return res.status(400).json({ success: false, message: "Invalid passengers data." });
+        }
+        const liveAdults = Math.max(1, Number(req.body.adults || 1));
+        const liveChildren = Math.max(0, Number(req.body.children || 0));
+        const liveInfants = Math.max(0, Number(req.body.infants || 0));
+        const aoPayFareObj = Array.isArray(req.body.aoPayFlight?.fares) ? req.body.aoPayFlight.fares[0] || {} : {};
+        const reqAdultFare = Number(req.body.adultFare || aoPayFareObj.adult_Fare || aoPayFareObj.total_Fare || 0);
+        const reqTotalFare = Number(req.body.totalFare || aoPayFareObj.total_Fare || 0);
+        const liveAdultFare = Number(liveFlightData.adultFare || reqAdultFare || 0);
+        const liveChildFare = Number(liveFlightData.childFare || liveAdultFare);
+        const liveInfantFare = Number(liveFlightData.infantFare || liveAdultFare);
+        const computedLiveTotal = (liveAdults * liveAdultFare) + (liveChildren * liveChildFare) + (liveInfants * liveInfantFare);
+        const liveTotalFare = Number((computedLiveTotal > 0 ? computedLiveTotal : reqTotalFare).toFixed(2));
+        const customerMobile = String(req.body.customerMobile || livePassengers[0]?.mobile || "").trim();
 
-      if (!mongoose.Types.ObjectId.isValid(flightOfferId)) {
+        const liveBooking = await Booking.create({
+          bookingSource: ["Website", "App", "WhatsApp", "Admin"].includes(req.body.bookingSource) ? req.body.bookingSource : "Website",
+          customerId: req.customer._id,
+          customerEmail: email,
+          customerPhone: customerMobile,
+          customerWhatsApp: customerMobile,
+          flightOfferId: null,
+          flight: {
+            ...liveFlightData,
+            isLiveFlight: true,
+            provider: "AO_PAY",
+            fromAirport: { code: liveFlightData.from || "" },
+            toAirport: { code: liveFlightData.to || "" },
+            departureDate: liveFlightData.date || "",
+            returnDate: liveFlightData.returnDate || "",
+            tripType: liveFlightData.tripType || "oneway",
+          },
+          passengers: livePassengers,
+          adults: liveAdults,
+          children: liveChildren,
+          infants: liveInfants,
+          adultFare: liveAdultFare,
+          childFare: liveChildFare,
+          infantFare: liveInfantFare,
+          totalFare: liveTotalFare,
+          paymentAmountINR: liveTotalFare,
+          currency: String(req.body.displayCurrency || "INR").toUpperCase(),
+          fareSnapshot: {
+            originalCurrency: "INR",
+            displayCurrency: String(req.body.displayCurrency || "INR").toUpperCase(),
+            originalAdultFare: liveAdultFare,
+            originalChildFare: liveChildFare,
+            originalInfantFare: liveInfantFare,
+            originalTotalFare: liveTotalFare,
+            rateToINR: 1,
+            displayRateToINR: 1,
+            appliedRate: 1,
+            capturedAt: new Date(),
+          },
+          bookingStatus: "Pending",
+          paymentStatus: "Pending",
+          pendingExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        });
         cleanupFiles();
-        return res.status(400).json({
-          success: false,
-          message: "Invalid flight offer ID",
+        return res.status(201).json({
+          success: true,
+          message: "Live flight booking created successfully.",
+          booking: liveBooking,
         });
       }
 
-      const offer = await FlightOffer.findById(flightOfferId);
+      const flightOfferId = String(req.body.flightOfferId || "").trim();
+      let offer = null;
+
+      if (isLiveFlight) {
+        const aoPayFlight = req.body.aoPayFlight || {};
+        const firstSeg = Array.isArray(aoPayFlight.segments) ? aoPayFlight.segments[0] || {} : {};
+        const fareObj = Array.isArray(aoPayFlight.fares) ? aoPayFlight.fares[0] || {} : {};
+        offer = {
+          _id: null,
+          isLiveFlight: true,
+          aoPaySearchKey: String(req.body.aoPaySearchKey || aoPayFlight.search_Key || ""),
+          aoPayFlightKey: String(req.body.aoPayFlightKey || aoPayFlight.flight_Key || ""),
+          airline: firstSeg.airline_Name || aoPayFlight.airline_Code || "AO Pay Live",
+          flightNumber: aoPayFlight.flight_Numbers || firstSeg.flight_Number || "",
+          origin: aoPayFlight.origin || firstSeg.origin || "",
+          destination: aoPayFlight.destination || firstSeg.destination || "",
+          departureDate: aoPayFlight.travelDate || firstSeg.departure_Date || "",
+          fromAirport: { code: String(aoPayFlight.origin || firstSeg.origin || "").toUpperCase() },
+          toAirport: { code: String(aoPayFlight.destination || firstSeg.destination || "").toUpperCase() },
+          currency: fareObj.currency || "INR",
+          adultFare: Number(fareObj.adult_Fare || fareObj.total_Fare || req.body.adultFare || 0),
+          childFare: Number(fareObj.child_Fare || 0),
+          infantFare: Number(fareObj.infant_Fare || 0),
+          offerStatus: "Active",
+          availableSeats: 9,
+        };
+      } else {
+        if (!mongoose.Types.ObjectId.isValid(flightOfferId)) {
+          cleanupFiles();
+          return res.status(400).json({
+            success: false,
+            message: "Invalid flight offer ID",
+          });
+        }
+
+        offer = await FlightOffer.findById(flightOfferId);
+      }
 
       if (!offer) {
         cleanupFiles();
@@ -710,33 +817,44 @@ router.post(
 
       try {
         await session.withTransaction(async () => {
-          const updatedOffer = await FlightOffer.findOneAndUpdate(
-            {
-              _id: flightOfferId,
-              offerStatus: "Active",
-              availableSeats: { $gte: seatsRequired },
-            },
-            {
-              $inc: {
-                availableSeats: -seatsRequired,
+          let updatedOffer = null;
+          let flightSnapshot;
+
+          if (isLiveFlight) {
+            flightSnapshot = {
+              ...offer,
+              _id: null,
+              isLiveFlight: true,
+            };
+          } else {
+            updatedOffer = await FlightOffer.findOneAndUpdate(
+              {
+                _id: flightOfferId,
+                offerStatus: "Active",
+                availableSeats: { $gte: seatsRequired },
               },
-            },
-            {
-              new: true,
-              runValidators: true,
-              session,
-            }
-          );
-
-          if (!updatedOffer) {
-            const seatError = new Error(
-              "Not enough seats are available for this flight"
+              {
+                $inc: {
+                  availableSeats: -seatsRequired,
+                },
+              },
+              {
+                new: true,
+                runValidators: true,
+                session,
+              }
             );
-            seatError.statusCode = 409;
-            throw seatError;
-          }
 
-          const flightSnapshot = updatedOffer.toObject();
+            if (!updatedOffer) {
+              const seatError = new Error(
+                "Not enough seats are available for this flight"
+              );
+              seatError.statusCode = 409;
+              throw seatError;
+            }
+
+            flightSnapshot = updatedOffer.toObject();
+          }
 
           const createdBookings = await Booking.create(
             [
@@ -746,7 +864,7 @@ router.post(
                 customerEmail: email,
                 customerPhone: customerMobile,
                 customerWhatsApp: customerMobile,
-                flightOfferId: updatedOffer._id,
+                flightOfferId: isLiveFlight ? null : updatedOffer._id,
                 flight: flightSnapshot,
                 passengers,
                 adults,
@@ -783,6 +901,35 @@ router.post(
         });
       } finally {
         await session.endSession();
+      }
+
+      // Send Booking Created notification after the booking transaction commits.
+      // Notification failure must never affect booking success.
+      try {
+        if (booking.customerId) {
+          const existingNotification = await Notification.findOne({
+            recipient: booking.customerId,
+            type: "booking",
+            "metadata.bookingId": String(booking._id),
+            "metadata.event": "booking_created",
+          }).select("_id");
+
+          if (!existingNotification) {
+            await Notification.create({
+              recipient: booking.customerId,
+              title: "Booking Received",
+              message: `Your booking ${booking.bookingReference} has been received. Booking status: ${booking.bookingStatus}. Payment status: ${booking.paymentStatus}.`,
+              type: "booking",
+              metadata: {
+                bookingId: String(booking._id),
+                bookingReference: booking.bookingReference,
+                event: "booking_created",
+              },
+            });
+          }
+        }
+      } catch (notificationError) {
+        console.error("Booking Created notification failed:", notificationError);
       }
 
       return res.status(201).json({
@@ -1250,6 +1397,7 @@ router.patch("/:id/status", adminAuth, async (req, res) => {
 
     let booking;
     let seatsRestored = false;
+    let previousBookingStatus = null;
 
     await session.withTransaction(async () => {
       const existingBooking = await Booking.findById(req.params.id)
@@ -1260,6 +1408,8 @@ router.patch("/:id/status", adminAuth, async (req, res) => {
         error.statusCode = 404;
         throw error;
       }
+
+      previousBookingStatus = existingBooking.bookingStatus;
 
       if (existingBooking.bookingStatus === "Cancelled") {
         const error = new Error("This booking is already cancelled");
@@ -1408,9 +1558,84 @@ router.patch("/:id/status", adminAuth, async (req, res) => {
         booking.ticketPdfGeneratedAt = new Date();
         await booking.save();
         console.log("Booking PDF ticket generated:", pdfPath);
+
       } catch (pdfError) {
         console.error("Booking PDF generation failed:", pdfError);
       }
+    }
+
+    // Retry Ticket Ready notification whenever a confirmed booking has a saved PDF.
+    // This does not regenerate the PDF or resend Email/WhatsApp.
+    if (
+      bookingStatus === "Confirmed" &&
+      booking.ticketPdfPath &&
+      booking.customerId
+    ) {
+      try {
+        const existingNotification = await Notification.findOne({
+          recipient: booking.customerId,
+          type: "ticket",
+          "metadata.bookingId": String(booking._id),
+          "metadata.event": "ticket_ready",
+        }).select("_id");
+
+        if (!existingNotification) {
+          await Notification.create({
+            recipient: booking.customerId,
+            title: "Ticket Ready",
+            message: `Your provisional ticket for booking ${booking.bookingReference} is ready.`,
+            type: "ticket",
+            metadata: {
+              bookingId: String(booking._id),
+              bookingReference: booking.bookingReference,
+              event: "ticket_ready",
+            },
+          });
+        }
+      } catch (notificationError) {
+        console.error("Ticket Ready notification failed:", notificationError);
+      }
+    }
+
+    // Notify customer only after a real booking status transition.
+    // Notification errors must never affect the booking status update.
+    try {
+      if (
+        booking.customerId &&
+        previousBookingStatus !== bookingStatus &&
+        ["Confirmed", "Cancelled"].includes(bookingStatus)
+      ) {
+        const event = bookingStatus === "Confirmed"
+          ? "booking_confirmed"
+          : "booking_cancelled";
+
+        const existingNotification = await Notification.findOne({
+          recipient: booking.customerId,
+          type: bookingStatus === "Cancelled" ? "cancellation" : "booking",
+          "metadata.bookingId": String(booking._id),
+          "metadata.event": event,
+        }).select("_id");
+
+        if (!existingNotification) {
+          await Notification.create({
+            recipient: booking.customerId,
+            title: bookingStatus === "Confirmed"
+              ? "Booking Confirmed"
+              : "Booking Cancelled",
+            message: bookingStatus === "Confirmed"
+              ? `Your booking ${booking.bookingReference} has been confirmed.`
+              : `Your booking ${booking.bookingReference} has been cancelled.`,
+            type: bookingStatus === "Cancelled" ? "cancellation" : "booking",
+            metadata: {
+              bookingId: String(booking._id),
+              bookingReference: booking.bookingReference,
+              event,
+            },
+          });
+        }
+      }
+    } catch (notificationError) {
+      console.error("Booking status notification failed:", notificationError);
     }
 
     return res.json({
@@ -1547,6 +1772,35 @@ router.patch("/:id/original-pnr", adminAuth, async (req, res) => {
     await booking.save();
     const delivery = await deliverTicket(booking, 2);
 
+    // Notify only after the final PDF has been generated and saved.
+    // Email/WhatsApp delivery results do not control this in-app notification.
+    try {
+      if (delivery.pdfGenerated && booking.ticketPdfPath && booking.customerId) {
+        const existingNotification = await Notification.findOne({
+          recipient: booking.customerId,
+          type: "ticket",
+          "metadata.bookingId": String(booking._id),
+          "metadata.event": "final_ticket_issued",
+        }).select("_id");
+
+        if (!existingNotification) {
+          await Notification.create({
+            recipient: booking.customerId,
+            title: "Final E-Ticket Issued",
+            message: `Your final airline e-ticket for booking ${booking.bookingReference} is ready. Original Airline PNR: ${booking.originalAirlinePNR}.`,
+            type: "ticket",
+            metadata: {
+              bookingId: String(booking._id),
+              bookingReference: booking.bookingReference,
+              event: "final_ticket_issued",
+            },
+          });
+        }
+      }
+    } catch (notificationError) {
+      console.error("Final E-Ticket notification failed:", notificationError);
+    }
+
     return res.json({
       success: true,
       message: "Original Airline PNR saved. Final E-Ticket sent to Email & WhatsApp.",
@@ -1559,6 +1813,82 @@ router.patch("/:id/original-pnr", adminAuth, async (req, res) => {
   }
 });
 
+
+
+// Retry only the in-app Final E-Ticket notification.
+// This endpoint must never regenerate PDFs or send Email/WhatsApp.
+router.patch("/:id/retry-final-ticket-notification", adminAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid booking ID" });
+    }
+
+    const booking = await Booking.findById(req.params.id);
+
+    if (!booking) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    if (
+      booking.bookingStatus === "Cancelled" ||
+      booking.bookingStatus !== "Confirmed" ||
+      booking.paymentStatus !== "Paid" ||
+      !booking.paymentVerifiedAt ||
+      booking.paymentProvider !== "PhonePe" ||
+      booking.paymentState !== "COMPLETED" ||
+      !booking.paymentTransactionId ||
+      booking.paymentReviewRequired === true ||
+      !booking.originalAirlinePNR ||
+      !booking.ticketPdfPath ||
+      !booking.stage2DeliveredAt ||
+      !booking.customerId
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Final ticket must be issued and delivered successfully before notification retry.",
+      });
+    }
+
+    const existingNotification = await Notification.findOne({
+      recipient: booking.customerId,
+      type: "ticket",
+      "metadata.bookingId": String(booking._id),
+      "metadata.event": "final_ticket_issued",
+    }).select("_id");
+
+    if (existingNotification) {
+      return res.json({
+        success: true,
+        alreadyExists: true,
+        message: "Customer already has the Final E-Ticket notification.",
+      });
+    }
+
+    await Notification.create({
+      recipient: booking.customerId,
+      title: "Final E-Ticket Issued",
+      message: `Your final airline e-ticket for booking ${booking.bookingReference} is ready. Original Airline PNR: ${booking.originalAirlinePNR}.`,
+      type: "ticket",
+      metadata: {
+        bookingId: String(booking._id),
+        bookingReference: booking.bookingReference,
+        event: "final_ticket_issued",
+      },
+    });
+
+    return res.json({
+      success: true,
+      alreadyExists: false,
+      message: "Final E-Ticket notification sent to customer inbox.",
+    });
+  } catch (error) {
+    console.error("Final ticket notification retry failed:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retry Final E-Ticket notification.",
+    });
+  }
+});
 
 
 module.exports = router;
